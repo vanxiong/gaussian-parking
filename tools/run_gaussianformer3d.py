@@ -10,6 +10,7 @@ import torch
 from mmengine import Config
 from mmengine.registry import MODELS
 from prepare_capture import prepare, ORDER
+from student_ablation import transform
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'GaussianFormer3D'))
@@ -61,6 +62,7 @@ def infer_capture(network, config, capture, queries=None):
 
 def infer_arrays(network, config, arrays, queries=None):
     """Frozen inference on memory-backed inputs, independent of file transport."""
+    arrays, ablation = transform(arrays)
     images = torch.from_numpy(arrays['img'])[None].cuda()
     points = [torch.from_numpy(arrays['points']).cuda()]
     depth = torch.from_numpy(arrays['dpt'])[None].cuda()
@@ -80,7 +82,7 @@ def infer_arrays(network, config, arrays, queries=None):
     elapsed = time.perf_counter() - started
     raw = labels.reshape(200,200,16).cpu().numpy().astype(np.uint8)
     confidence = confidence.reshape(200,200,16).cpu().numpy().astype(np.float32)
-    stats = {'inference_seconds':elapsed,'peak_cuda_allocated_GB':torch.cuda.max_memory_allocated()/1e9,
+    stats = {'student_ablation':ablation,'inference_seconds':elapsed,'peak_cuda_allocated_GB':torch.cuda.max_memory_allocated()/1e9,
              'anchor_assignment':('canonical_fixed_permutation_v1'
                                   if not network.lifter.training and network.lifter.deterministic_eval
                                   else 'random'),
