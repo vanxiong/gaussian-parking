@@ -1,11 +1,11 @@
-# 01 planner semantic cost
+# 02 camera rgb views
 
-Compare enabled versus disabled learned semantic planning costs. Current LiDAR clearance and all inference, freshness, braking and collision checks stay active. The disabled path clears accumulated semantic costs every update. This isolates planner utility, not inference speed.
+Compare all, front-three and rear-three RGB inputs by masking the other normalized RGB views. Six slots, projection matrices, depth guidance and LiDAR points remain intact. This is RGB information masking, not physical camera removal or reduced compute.
 
 ## Select conditions
 
-Edit `configs/student_ablation.json`: `semantic_cost` accepts enabled, disabled.
-The shipped condition is `disabled`; the baseline is `enabled`.
+Edit `configs/student_ablation.json`: `camera_rgb_views` accepts all, front-three, rear-three.
+The shipped condition is `front-three`; the baseline is `all`.
 Restart the process between conditions. Do not change configuration during a run.
 The effective condition is recorded in prediction/timing stats or driving evidence metrics.
 
@@ -16,10 +16,10 @@ environments, external runtime, restored upstream sources, weights and results a
 Run from the clone root after copying the files into your own branch:
 
 ```powershell
-.\drive_gaussianformer3d.bat --headless --evaluation-snapshots
+.\evaluation\evaluate_stationary.bat --repeats 20 --anchor-assignment deterministic
 ```
 
-Use identical start/goal, speed cap, scene and timeout for each pair. Record success/failure, collisions, minimum clearance (if available in logs), completion time and final pose error. Run multiple matched scenarios; report failures too.
+Compare occupied IoU, precision, recall and median inference latency. Capture once, then replay the same run for each condition using .\evaluation\evaluate_gaussianformer3d.bat --run <Windows-run-directory> --frames 1 --repeats 20 --anchor-assignment deterministic. Use several matched viewpoints. Each replay creates a separate report. Repeated timing forwards are not independent accuracy samples.
 
 ## Review and commit
 

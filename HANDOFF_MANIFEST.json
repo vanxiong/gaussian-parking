@@ -2,12 +2,12 @@
   "source_commit": "819752b08f2677bd8862f5cf084a115657b8337f",
   "tracked_files_copied": 164,
   "modified": [
-    "simulation/lidar_evidence.py"
+    "tools/run_gaussianformer3d.py"
   ],
   "added": [
     "configs/student_ablation.json",
     "docs/STUDENT_ABLATION.md",
-    "simulation/student_ablation.py"
+    "tools/student_ablation.py"
   ],
   "source_hashes": {
     ".gitattributes": "212872eec36ba8c3dff1c57ef4e2fffaef1404fec183f6556250af233efe5586",

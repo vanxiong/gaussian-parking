@@ -4,7 +4,6 @@ import math
 from pathlib import Path
 import cv2
 import numpy as np
-from student_ablation import setting
 
 
 def update_evidence(evidence,capture,labels,confidence,reference,footprint,min_solid_height=.30):
@@ -17,13 +16,6 @@ def update_evidence(evidence,capture,labels,confidence,reference,footprint,min_s
     ego=np.asarray(metadata['world_from_ego'])
     world_from_lidar=ego@np.asarray(lidar['ego_from_lidar'])
     metrics=update_lidar(evidence,current[:,:3],ego,world_from_lidar,footprint,min_solid_height)
-    mode=setting()
-    metrics['student_ablation']={'semantic_cost':mode}
-    if mode=='disabled':
-        evidence.semantic.fill(0)
-        metrics['gaussian_obstacle_voxels']=0
-        metrics['semantic_cost_source']='disabled by planner ablation; inference still runs'
-        return metrics
     indices=np.argwhere((labels>0)&~np.isin(labels,[11,12,13,14,17])&(confidence>=.35))
     local_xyz=(indices+.5)*.5+[-50.,-50.,-5.]
     predicted=local_xyz@reference[:3,:3].T+reference[:3,3]
