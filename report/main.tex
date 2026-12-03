@@ -1,0 +1,312 @@
+% CMPE 249 Final Report -- DRAFT
+% Build on Overleaf (pdfLaTeX) or locally:  pdflatex main && bibtex main && pdflatex main && pdflatex main
+% Red [TODO ...] notes mark items the team must confirm. Set \showtodosfalse to hide them for submission.
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{cite}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+
+\newif\ifshowtodos
+\showtodostrue
+\newcommand{\todo}[1]{\ifshowtodos\textcolor{red}{[TODO: #1]}\fi}
+\newcommand{\pp}{\,pp}
+\newcommand{\gf}{GaussianFormer3D}
+
+\begin{document}
+
+\title{Frozen GaussianFormer3D in the Loop: Evaluating Camera--LiDAR Occupancy Prediction for Simulated Autonomous Parking}
+
+\author{
+\IEEEauthorblockN{Van Xiong, Kayvaun Khoshkhou, Arash Heidari, Rammy Baroudi}
+\IEEEauthorblockA{Department of Computer Engineering, San Jos\'e State University\\
+CMPE 249 Intelligent Autonomous Systems, Fall 2026}
+\IEEEauthorblockA{Code: \href{https://github.com/vanxiong/gaussian-parking}{\texttt{github.com/vanxiong/gaussian-parking}} \quad
+Video: \href{https://youtu.be/TODO}{\texttt{\todo{2-minute video link}}}}
+}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{abstract}
+Occupancy models are scored on real driving datasets, but rarely measured after transfer to a new sensor domain inside a control loop. We deploy GaussianFormer3D, a pretrained camera--LiDAR occupancy network, with frozen weights in an NVIDIA Isaac Sim parking scenario. Its output is a soft semantic cost for a Hybrid A* planner, while hard clearance comes only from the current LiDAR scan. In every scripted parking scenario, the integrated system stopped within the 0.2\,m goal tolerance, including a 74\,s street-to-lot route and a 6\,s injected perception delay. It also correctly refused a blocked destination. To measure perception independently of driving success, we voxelize the simulator's own scene geometry on the model's $200\times200\times16$ grid. Over four viewpoints and 20 seeds each, occupied IoU is 13.6--18.4\% (mean 15.5\%), precision 24.7\%, and recall 29.4\%. Predicting everything as empty scores higher voxel accuracy than the model. A 400-run paired ablation study shows that realistic car meshes help slightly (+0.72\pp{} IoU) and that higher camera resolution consistently hurts ($-4.58$\pp{}). Ten past LiDAR sweeps add nothing measurable ($-0.05$\pp{}), and removing a building changes IoU in opposite directions at different viewpoints. Many false positives are labeled drivable surface. Live capture-to-result latency is 817\,ms against a 197\,ms forward pass. The frozen model is usable as a soft prior, not as a hard safety input, in this simulated domain.
+\end{abstract}
+
+\begin{IEEEkeywords}
+3D occupancy prediction, camera--LiDAR fusion, Gaussian scene representation, simulation, autonomous parking, domain shift
+\end{IEEEkeywords}
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+
+Parking is a low-speed but geometrically demanding driving task. The vehicle must find free space and keep a clearance of a few tens of centimeters from parked cars, curbs, and structures, often while reversing. Bounding-box detectors describe only known object categories. 3D semantic occupancy prediction instead labels every cell of a voxel grid around the ego vehicle as empty or as one of several semantic classes. This makes it attractive for planning around irregular geometry~\cite{tian2023occ3d,wei2023surroundocc}.
+
+State-of-the-art occupancy networks are trained and evaluated on real datasets such as nuScenes~\cite{caesar2020nuscenes}. Two questions are rarely answered for a pretrained model taken off the shelf. First, how accurate is it on a sensor domain it was never trained on? Second, how should its delayed and imperfect output be combined with a planner that controls a moving vehicle? Simulation is a natural place to study both. It provides exact scene geometry for ground truth and allows controlled, repeatable changes to the scene and sensors. It also lets failures happen safely.
+
+This project follows the course's \emph{Apply and Evaluate} track. We do not train or fine-tune any model. We take the public GaussianFormer3D checkpoint~\cite{zhao2025gaussianformer3d}, keep it frozen, and study it in a closed-loop NVIDIA Isaac Sim~\cite{isaacsim} parking scenario. Our contributions are:
+\begin{itemize}
+  \item \textbf{A closed-loop integration} of a frozen camera--LiDAR occupancy network with a simulated vehicle. Isaac Sim on Windows streams synchronized six-camera and 11-sweep LiDAR captures to a resident Linux CUDA worker, and the model's output drives a footprint-checked Hybrid A* planner and a pure-pursuit controller. The checkpoint loads all 941 tensors with strict matching.
+  \item \textbf{A safety-aware perception interface.} Learned occupancy contributes only a soft semantic cost. Hard clearance comes from the current LiDAR scan, and the vehicle brakes when its perception is stale. We exercise this with scripted scenarios, including an injected 6\,s model delay.
+  \item \textbf{An independent geometric evaluation protocol.} Ground truth is voxelized from the rendered USD scene, not from LiDAR hits or model output, on the model's exact grid. We score it with occupied IoU, precision, and recall against an all-empty baseline.
+  \item \textbf{A 400-prediction paired ablation study} across four viewpoints, covering car appearance, building presence, camera resolution, and LiDAR history, with per-pose confidence intervals.
+  \item \textbf{A negative-result analysis.} We diagnose low IoU, systematic over-prediction of drivable surface, a resolution paradox, and seed sensitivity from random anchor assignment, and we identify what our experiments cannot yet attribute.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Related Work}
+
+\textbf{Vision-based occupancy prediction.} MonoScene~\cite{cao2022monoscene} introduced camera-only semantic scene completion. BEVFormer~\cite{li2022bevformer} showed how spatiotemporal transformers can lift multi-camera features into a bird's-eye-view representation. TPVFormer~\cite{huang2023tpvformer} generalized this to three orthogonal planes (tri-perspective view) and predicts occupancy by summing features projected onto each plane. SurroundOcc~\cite{wei2023surroundocc} builds a multi-scale 3D feature volume with spatial cross-attention. It also introduced the dense $200\times200\times16$ nuScenes occupancy labels that our checkpoint was trained on. Occ3D~\cite{tian2023occ3d} provides visibility-aware occupancy benchmarks.
+
+\textbf{Gaussian scene representations.} GaussianFormer~\cite{huang2024gaussianformer} replaces dense voxel or plane features with a sparse set of learnable 3D semantic Gaussians. These are refined by attention and then splatted to voxels, which reduces memory use. GaussianFormer3D~\cite{zhao2025gaussianformer3d} extends this to camera--LiDAR input. LiDAR points initialize Gaussian positions, and a 3D deformable attention mechanism based on DFA3D~\cite{li2023dfa3d} lifts image features at LiDAR-guided depths. It reports 43.3\% occupied IoU and 27.1\% semantic mIoU on SurroundOcc-nuScenes.
+
+\textbf{Multi-modal occupancy.} OpenOccupancy~\cite{wang2023openoccupancy} established camera-only, LiDAR-only, and fused baselines for surrounding occupancy. Our project motivates the same comparison for planning but has not yet run it.
+
+\textbf{Simulation for perception evaluation.} Simulators such as CARLA~\cite{dosovitskiy2017carla} are widely used for closed-loop driving. Johnson-Roberson et al.~\cite{johnsonroberson2017matrix} showed that synthetic data can replace real annotations for some tasks, while a domain gap remains. We use simulation in the reverse direction. We deploy a model trained on real data into simulation and measure the transfer gap directly against exact geometry.
+
+\textbf{Planning.} Our planner follows Hybrid A*~\cite{dolgov2010path} over a footprint-checked occupancy map~\cite{elfes1989occupancy}. Path tracking uses pure pursuit~\cite{coulter1992pure}.
+
+\textbf{How we differ.} Prior occupancy work reports offline benchmark scores on the training domain. We instead (i) keep weights frozen and change the domain, (ii) put the model inside a control loop with real latency, and (iii) run controlled scene and sensor ablations that real datasets cannot provide.
+
+% ---------------------------------------------------------------------------
+\section{Methodology}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig_pipeline.pdf}
+  \caption{System architecture. Isaac Sim (Windows) renders six RGB cameras and a 360$^\circ$ PhysX LiDAR. Each synchronized capture is sent to a persistent GaussianFormer3D worker in WSL, which keeps the frozen model loaded across frames. Predicted occupancy (blue path) becomes a decaying semantic \emph{soft} cost. The current LiDAR scan (orange path) is the only source of \emph{hard} free-space and obstacle evidence. A CPU Hybrid A* worker plans over the combined 0.2\,m evidence map, and a pure-pursuit controller at 60\,Hz drives the PhysX vehicle. Localization comes from simulator poses.}
+  \label{fig:pipeline}
+\end{figure*}
+
+\subsection{Problem formulation}
+Let $\mathcal{V}$ be the model's voxel grid of $200\times200\times16$ cells with edge 0.5\,m and origin $(-50,-50,-5)$\,m in the LiDAR frame. It covers $100\times100\times8$\,m. At time $t$ the vehicle observes six RGB images $\mathbf{I}_t=\{I_t^{(c)}\}_{c=1}^{6}$ with calibration $\{K^{(c)},T^{(c)}\}$ and a LiDAR point set $\mathbf{P}_t$ that aggregates the current sweep and ten earlier sweeps, registered into the current LiDAR frame. A frozen network $f_\theta$ predicts a label and a confidence for every voxel:
+\begin{equation}
+  (\hat{y}_v,\ \hat{p}_v) = f_\theta(\mathbf{I}_t,\mathbf{P}_t)_v,\qquad \hat{y}_v\in\{0,\dots,17\},
+\end{equation}
+where class 17 is \emph{empty}. For binary occupancy we define $\hat{o}_v=\mathbf{1}[\hat{y}_v\neq 17]$. The parameters $\theta$ are never updated.
+
+The driving task is to bring the vehicle from a start pose to a goal parking pose $g=(x_g,y_g,\psi_g)$ without collision. A run counts as parked when the rear-axle pose is within 0.2\,m and $7^\circ$ of $g$ and the vehicle has nearly stopped. The planner searches for a path $\pi$ that minimizes
+\begin{equation}
+  \begin{split}
+  J(\pi)=\sum_{k}\Big[&\ell_k w_{d_k} + 0.1|\delta_k| + 0.7\,S_k\\
+  &+ 1.5\,\mathbf{1}[d_k\neq d_{k-1}] + L_k\Big],
+  \end{split}
+\end{equation}
+where $\ell_k$ is the primitive length, $w_d\in\{1,1.35\}$ is the cost for forward or reverse driving, $\delta_k$ is the steering angle, $S_k$ is the summed semantic cost under the vehicle footprint, the indicator penalizes gear changes, and $L_k$ is a lane-preference cost. The search is subject to a hard constraint: at every 0.1\,m intermediate pose, the inflated footprint must contain no LiDAR obstacle cell and must be at least 94\% observed free space. The learned model therefore shapes \emph{which} feasible path is chosen. It never decides \emph{whether} a path is feasible.
+
+\subsection{GaussianFormer3D}
+GaussianFormer3D represents the scene as $N$ semantic Gaussians $\mathcal{G}=\{(\mathbf{m}_i,\mathbf{s}_i,\mathbf{r}_i,\mathbf{c}_i)\}_{i=1}^{N}$ with mean, scale, rotation, and class logits~\cite{huang2024gaussianformer,zhao2025gaussianformer3d}. Our checkpoint uses $N=25{,}600$. The semantic field at a voxel center $\mathbf{x}$ is obtained by Gaussian-to-voxel splatting:
+\begin{equation}
+  \hat{\mathbf{o}}(\mathbf{x})=\sum_{i\in\mathcal{N}(\mathbf{x})}\exp\!\Big(-\tfrac12(\mathbf{x}-\mathbf{m}_i)^\top\Sigma_i^{-1}(\mathbf{x}-\mathbf{m}_i)\Big)\,\mathbf{c}_i,
+\end{equation}
+with $\Sigma_i=R_iS_iS_i^\top R_i^\top$. LiDAR voxels are assigned to Gaussian anchors to initialize their positions. Image features from a ResNet--FPN backbone are then sampled with LiDAR-guided 3D deformable attention~\cite{li2023dfa3d}, and several refinement blocks update the Gaussians. GaussianFormer-family models are trained on SurroundOcc-nuScenes labels with cross-entropy and Lov\'asz-softmax losses~\cite{huang2024gaussianformer}. We use the released weights unchanged and compute no loss. \todo{Van: confirm $N$, backbone depth, number of refinement blocks, and loss terms from the config.}
+
+\subsection{Simulation environment and sensors}
+The scene is a single parking lot in Isaac Sim 6.1.0 (release candidate 26). It contains a building with a canopy, ten parked sedans, traffic cones, and 14 numbered open bays. A connected street enters the lot for the street-to-parking scenario. The ego vehicle is a PhysX four-wheel sedan with a 2.7\,m wheelbase, simulated at 60\,Hz.
+
+The sensor rig mirrors the nuScenes camera order (front, front-right, front-left, back, back-left, back-right). Six pinhole cameras render $640\times360$ RGB images. A PhysX LiDAR produces instantaneous 360$^\circ$ scans at 10\,Hz, and eleven scans (current plus ten past) are registered into the current LiDAR frame using simulator poses. Sparse camera-space depth guidance is obtained by projecting current-scan points through the calibrated transforms. No rendered depth is used. Two properties differ from a real sensor. The PhysX LiDAR returns a 0--255 hit indicator, not material reflectance. Its scans are instantaneous, so they have no rolling-shutter motion distortion.
+
+\subsection{Deploying a frozen research checkpoint}
+The upstream code mixes several generations of OpenMMLab registries. We re-registered all components with MMEngine and implemented the parameter-free HardSimpleVFE directly. We also compiled the custom CUDA operators (MMCV deformable convolution and voxelization, DFA3D attention, and Gaussian aggregation) and tested them on the target GPU. A sparse-lifter indexing bug was corrected for the case where fewer LiDAR voxels exist than Gaussian anchors. None of these changes adds parameters. The checkpoint loads 941 tensors with strict matching.
+
+Isaac Sim runs on Windows, while the model's CUDA extensions build on Linux. We therefore run a \emph{resident} worker in WSL Ubuntu 24.04 that loads the model once and processes captures exchanged through files. Physics keeps running while a request is pending, and only one request is in flight at a time. Perception targets 2 captures per simulation second, and the actual rate is limited by worker throughput.
+
+\textbf{Anchor assignment.} At inference, the upstream lifter assigns LiDAR voxels to Gaussian anchors using the global random number generator. Identical inputs can therefore produce different predictions. We added an optional deterministic policy that canonically orders voxel coordinates and applies a private fixed permutation. All accuracy results in this paper use the original \emph{random} policy, with 20 fixed seeds per condition.
+
+\subsection{Perception-to-planning interface}
+\textbf{Hard evidence (LiDAR).} Only the current sweep updates clearance. Returns between 0.30 and 2.5\,m in height outside the ego footprint mark obstacle cells, dilated by $3\times3$. Rays traced from the sensor to every return carve observed free space, dilated by $5\times5$. Historical sweeps never mark free space, so a stale return cannot hide a moving obstacle.
+
+\textbf{Soft evidence (model).} A voxel contributes semantic cost if its class is not empty, noise, or a ground class (drivable surface, other flat, sidewalk, terrain), if $\hat{p}_v\ge0.35$, and if its center height is between 0.14 and 2.5\,m. The semantic layer decays by a factor of 0.8 per update and is Gaussian-blurred, so isolated predictions fade.
+
+\textbf{Freshness.} A prediction is \emph{stale} if its capture is more than 4\,s old in simulation time or 8\,s in wall time (configurable). While stale, the vehicle brakes and replans. A delayed path is accepted only after it is re-validated against evidence refreshed after the request was made.
+
+\subsection{Planning and control}
+The Hybrid A* search expands motion primitives of 0.6\,m (1.8\,m far from the goal in street mode) in forward and reverse. Steering angles are $\{0,\pm0.4,\pm0.65\}$\,rad, and heading is discretized into 72 bins. The heuristic is $1.15\,\|\mathbf{p}-\mathbf{p}_g\|+2.5\,|\Delta\psi|$, and search stops after 35{,}000 expansions. The footprint is inflated by 0.13\,m per side. The controller is pure pursuit~\cite{coulter1992pure} on the rear axle:
+\begin{equation}
+  \delta=\operatorname{clip}\!\Big(\arctan\frac{2L\,y_{\text{la}}}{\ell^2},\,\pm0.65\Big),\qquad \ell=1.2+0.35|v|,
+\end{equation}
+where $L=2.7$\,m and $y_{\text{la}}$ is the lateral offset of the look-ahead point. Steering is rate-limited to 0.55\,rad/s. Speed follows a PI loop toward $\min\!\big(v_{\text{cap}},\sqrt{0.6/\kappa},\,0.6\,d\big)$, where $\kappa$ is path curvature and $d$ is the remaining distance. The cruising cap defaults to 1\,m/s, and maneuvers near the goal, in reverse, or on tight curves are capped at 1\,m/s. \todo{Slides say ``up to 5\,m/s''; code allows a 0.2--6\,m/s cap with a 1\,m/s default. Agree on one statement.}
+
+\subsection{Independent geometric evaluation protocol}
+\label{sec:protocol}
+Ground truth comes from the rendered USD stage at the capture timestamp, not from LiDAR hits, the planner map, or model labels. The exporter removes the ego vehicle, overlays, and proxies. It voxelizes every visible cube, cylinder, cone, sphere, and closed convex mesh as a \emph{filled solid}, using interior tests and triangle--voxel intersection on the model's exact grid. Unsupported non-convex geometry raises an error rather than silently becoming a bounding box. The scored region of interest (ROI) keeps voxels within 30\,m horizontally, inside the scene footprint, and with center height 0.3--3.0\,m. It excludes an ego column with $|x|\le2.5$\,m and $|y|\le1.4$\,m. Occluded voxels are scored; no visibility mask is applied. With true positives (TP), false positives (FP), and false negatives (FN) summed over the ROI,
+\begin{equation}
+  \begin{gathered}
+  \text{IoU}=\frac{\mathit{TP}}{\mathit{TP}+\mathit{FP}+\mathit{FN}},\\
+  P=\frac{\mathit{TP}}{\mathit{TP}+\mathit{FP}},\qquad
+  R=\frac{\mathit{TP}}{\mathit{TP}+\mathit{FN}}.
+  \end{gathered}
+\end{equation}
+We also report voxel accuracy and the accuracy of an all-empty predictor, which exposes the strong class imbalance. Semantic mIoU is not reported, because a verified mapping from simulator objects to nuScenes classes does not yet exist. This filled-solid, occlusion-inclusive target differs from the SurroundOcc annotation protocol, so our scores are \emph{not} directly comparable with published nuScenes results.
+
+% ---------------------------------------------------------------------------
+\section{Experiments and Ablation Studies}
+
+\subsection{Setup}
+All experiments ran on one workstation with an NVIDIA RTX 5090 GPU. \todo{Van: CPU, RAM, driver, CUDA, PyTorch versions.} The simulator is Isaac Sim 6.1.0-rc.26 on Windows~11, and the model runs in Python 3.12 under WSL Ubuntu 24.04. Inference is FP32 with batch size 1.
+
+\subsection{Closed-loop integration}
+Table~\ref{tab:driving} lists the scripted scenarios. Every run reached the goal without a collision-watchdog overlap. The watchdog uses ground-truth geometry and only stops the experiment; it is never an input to the planner. In the delay test, the vehicle spent 353 physics steps braking on stale evidence and moved for 538 steps while inference was pending, which exercises the asynchronous path. When the destination bay was blocked, the planner rejected the goal and the vehicle stayed stopped. Each scenario ran once. These runs demonstrate integration, not a success rate.
+
+The reported position errors of about 0.200\,m reflect the \emph{stopping rule}, which ends a run as soon as the error falls below 0.2\,m. They do not measure parking precision. In addition, the planner always had LiDAR clearance, so these runs do not show how much the learned model contributes (Section~\ref{sec:failure}).
+
+\begin{table}[t]
+\centering
+\caption{Scripted closed-loop scenarios (single runs).}
+\label{tab:driving}
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Date & Scenario & Result & Pos.\ / head.\ err. & Updates \\
+\midrule
+Oct 31 & Parking & parked & 0.200\,m / 0.60$^\circ$ & -- \\
+Oct 31 & Occupied destination & held & -- & -- \\
+Oct 31 & 6\,s model delay & parked & 0.199\,m / 1.99$^\circ$ & -- \\
+Oct 31 & Street $\rightarrow$ parking (74.4\,s) & parked & 0.200\,m / 0.49$^\circ$ & -- \\
+Nov 15 & Parking & parked & 0.200\,m / 1.54$^\circ$ & 21 \\
+Nov 17 & Parking & parked & 0.199\,m / 0.86$^\circ$ & 21 \\
+Nov 17 & Street $\rightarrow$ parking & parked & 0.200\,m / 0.10$^\circ$ & 74 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Occupancy accuracy}
+\label{sec:accuracy}
+Table~\ref{tab:accuracy} reports the reference condition: ten realistic cars, building present, $640\times360$ RGB, and 11 sweeps. It is measured at four fixed viewpoints, each replayed with 20 seeds. Each pose has 52{,}530--55{,}840 scored voxels, of which 5{,}859--7{,}142 are occupied (12\% at the original pose). IoU ranges from 13.6\% to 18.4\%, and the seed-to-seed standard deviation is 0.5--1.3\pp. An earlier five-frame baseline from a driving sequence (Nov.~15) gave 15.4\% IoU, 28.4\% precision, and 25.2\% recall. Its voxel accuracy was 82.3\%, below the 87.2\% that an all-empty predictor achieves. Accuracy is therefore not a meaningful headline metric here. \todo{Van: the slides report 19.28\% IoU, 30.96\% precision, 33.82\% recall, and 82.75\% vs.\ 87.82\% accuracy. Which run is this? Pick one canonical number and use it in the abstract too.}
+
+\begin{table}[t]
+\centering
+\caption{Reference-condition occupancy (mean $\pm$ SD over 20 seeds, \%).}
+\label{tab:accuracy}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Viewpoint $(x, y, \psi)$ & IoU & Precision & Recall \\
+\midrule
+original $(-5,-2,0^\circ)$ & 18.37 $\pm$ 1.33 & 30.33 $\pm$ 1.81 & 31.78 $\pm$ 2.15 \\
+west aisle $(-12,0,0^\circ)$ & 14.43 $\pm$ 0.82 & 22.31 $\pm$ 1.04 & 29.01 $\pm$ 1.72 \\
+center north $(0,1.5,90^\circ)$ & 13.63 $\pm$ 0.47 & 23.35 $\pm$ 0.85 & 24.67 $\pm$ 0.82 \\
+east aisle $(12,0,180^\circ)$ & 15.43 $\pm$ 0.84 & 22.90 $\pm$ 1.31 & 32.14 $\pm$ 1.38 \\
+\midrule
+Equal-pose mean & 15.47 & 24.72 & 29.40 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Qualitative results}
+Fig.~\ref{fig:qual} compares predicted occupancy with LiDAR evidence around parked cars. The model finds regions near most cars, but its predictions often extend beyond the car bodies, and it fills cells on the drivable surface that are empty.
+
+\begin{figure}[t]
+  \centering
+  \fbox{\parbox[c][1.5in][c]{0.92\columnwidth}{\centering\small \todo{Van: insert \texttt{occupancy-comparison.png} or a driving overlay screenshot (purple = model, yellow = LiDAR). Screenshots may be raster; only diagrams and plots must be vector.}}}
+  \caption{Predicted occupancy (purple) versus current LiDAR returns (yellow) in the parking lot. Predictions cover most parked cars but spread beyond their bodies.}
+  \label{fig:qual}
+\end{figure}
+
+\subsection{Ablation study}
+\textbf{Design.} We ran 4 viewpoints $\times$ 5 conditions $\times$ 20 seeds, giving 400 scored predictions. Each ablation changes one factor relative to the reference.
+\begin{itemize}
+  \item \emph{Car appearance:} simple primitive cars versus a detailed CC0 sedan mesh (73 meshes, 16{,}300 triangles per car). LiDAR, collision geometry, and ground truth all keep the same simple-car proxies, so only the camera images change.
+  \item \emph{Building:} the building is removed. This changes images, LiDAR, and ground truth. We report the whole scene and a \emph{common region} that excludes every voxel the building occupied, so both variants have identical targets.
+  \item \emph{Resolution:} native $960\times540$ rendering. Intrinsics are scaled by 1.5, and extrinsics and LiDAR are bit-identical.
+  \item \emph{LiDAR history:} the current sweep only (zero-lag points) instead of 11 sweeps. RGB and depth guidance are bit-identical.
+\end{itemize}
+Seeds 42--61 are reset in every condition. Condition and pose order rotate and reverse across seeds, and two warm-up forward passes per condition are discarded. Effects are paired within each pose. We average them with equal weight per pose and report conditional 95\% $t$ intervals (19 degrees of freedom) over seeds. These intervals cover inference variation only, not variation across scenes.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_ablation_effects.pdf}
+  \caption{Paired change in occupied IoU per viewpoint (dot = mean of 20 seeds, bar = 95\% $t$ interval). The dashed orange line is the equal-pose mean. Only the resolution change has a consistent sign at all four viewpoints.}
+  \label{fig:ablation}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_precision_recall.pdf}
+  \caption{Precision versus recall for all 20 pose--condition cells (mean of 20 seeds each). Grey curves show constant IoU. Removing the building moves every viewpoint to high recall and low precision. Higher resolution loses precision at a similar recall.}
+  \label{fig:pr}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Equal-pose mean paired effects (pp) and sign of the IoU effect across four viewpoints.}
+\label{tab:ablation}
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}lrrrc@{}}
+\toprule
+Change & $\Delta$IoU & $\Delta P$ & $\Delta R$ & +/$-$ poses \\
+\midrule
+Simple $\rightarrow$ realistic cars & $+0.72$ & $+2.44$ & $-0.91$ & 4/0 \\
+Building removed: whole scene & $-1.89$ & $-10.00$ & $+34.75$ & 1/3 \\
+Building removed: common region & $+0.60$ & $+0.97$ & $-4.11$ & 2/2 \\
+RGB $640\rightarrow960$ px wide & $-4.58$ & $-10.22$ & $+0.85$ & 0/4 \\
+11 sweeps $\rightarrow$ current only & $-0.05$ & $-0.07$ & $-0.08$ & 1/3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Findings.} (i) \emph{Realistic cars} raise IoU at all four viewpoints, but only by +0.03 to +1.24\pp, and the interval excludes zero at three of them. The gain comes from precision. (ii) \emph{Higher resolution hurts everywhere} ($-3.4$ to $-6.6$\pp{} IoU), almost entirely through precision ($-10.2$\pp). (iii) \emph{LiDAR history has no measurable effect}: every per-pose interval contains zero. (iv) \emph{Building removal is viewpoint-dependent}. Whole-scene IoU falls at three poses and rises at center north. On the unchanged common region, the effect is positive at two poses and slightly negative at two, so we find no consistent benefit. Recall rises by 35\pp{} because the remaining target is much smaller (6{,}777 $\rightarrow$ 1{,}612 occupied cells at the original pose) while the model keeps predicting occupancy where the building was.
+
+\subsection{Runtime and memory}
+Fig.~\ref{fig:latency} breaks down latency (two warm-up passes followed by 15 timed passes). The CUDA-synchronized forward pass takes 197\,ms (median), and the full saved-input pipeline takes 312\,ms. In the live loop, the median time from sensor capture to an accepted result is 817\,ms. The extra time covers rendering, snapshot export, file transport, and scheduling. At the 1\,m/s cap, the vehicle moves about 0.8\,m during that time, which is why the planner treats predictions as delayed evidence. The first live update took 5.4\,s. Peak PyTorch-allocated GPU memory was 3.43\,GB, which excludes Isaac Sim's own use. A fresh worker process took 21.0\,s to start. \todo{Slides say 26\,s startup; confirm which run.}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_latency.pdf}
+  \caption{Perception latency on an RTX 5090 (FP32, batch 1). The live loop adds about 0.5\,s on top of the offline pipeline. These numbers do not support real-time operation at the nominal 2\,Hz request rate.}
+  \label{fig:latency}
+\end{figure}
+
+% ---------------------------------------------------------------------------
+\section{Failure Analysis, Negative Results and Limitations}
+\label{sec:failure}
+
+\textbf{F1: Low geometric accuracy.} Mean IoU of 15.5\% is far below the 43.3\% reported on nuScenes~\cite{zhao2025gaussianformer3d}. Some of this gap comes from the protocol. Our targets are filled solids that include occluded interiors, whereas nuScenes labels are surface-derived. We have not yet reproduced the 43.3\% figure on our own machine, so we cannot separate domain shift from protocol difference. The download and preflight checks for the official 6{,}019-sample validation set are implemented, but the full run is pending. \todo{Run \texttt{evaluate\_surroundocc.bat} if time permits; this is the single most informative missing number.}
+
+\textbf{F2: Over-prediction of drivable surface.} We diagnosed false positives in the building-free scene at the original pose (Fig.~\ref{fig:fp}). 39\% of false-positive voxels carry the label \emph{drivable surface}, and 21\% carry \emph{car}. Inside the volume the building used to occupy, 58\% are drivable surface and 24\% are manmade. None of these false-positive voxels contained a LiDAR return from any saved sweep. 40\% of them were crossed by current free-space rays, meaning LiDAR observed at least part of the cell as empty (17\% inside the former building volume). These patterns suggest that the model hallucinates ground and structure from scene priors learned on nuScenes, even where LiDAR shows empty space. Our planner already ignores ground classes in the cost layer, which limits the impact on driving.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_fp_classes.pdf}
+  \caption{Predicted class of false-positive voxels in the building-free scene (original pose, 20 seeds). Drivable surface dominates, especially where the building was removed.}
+  \label{fig:fp}
+\end{figure}
+
+\textbf{F3: The resolution paradox.} We expected sharper images to help. Instead, $960\times540$ lowered IoU at every viewpoint. LiDAR and extrinsics were bit-identical, and the intrinsics were scaled consistently, so geometry is not the cause. A plausible explanation is that the image backbone and attention sampling were tuned to the training-time input scale, so a different pixel scale shifts feature statistics. We did not test this. \todo{Optional: confirm the training input resolution in the config to support or reject this.}
+
+\textbf{F4: LiDAR history adds nothing in static scenes.} Using only the current sweep changed IoU by $-0.05$\pp{} with all intervals containing zero. Our evaluation poses are stationary and the scene is static, so past sweeps add little new geometry. This result does not imply that history is useless while driving.
+
+\textbf{F5: Seed sensitivity.} Random LiDAR-to-anchor assignment makes repeated inference on identical inputs differ by up to 1.3\pp{} IoU (one SD). A single-run comparison therefore cannot detect effects smaller than about 1\pp, which is why every ablation uses 20 paired seeds. The deterministic assignment policy removes this source of variation. \todo{Van: add the random vs.\ deterministic results from \texttt{reports/anchor\_assignment\_fix/RESULTS.md}.}
+
+\textbf{F6: Model contribution to driving is unmeasured.} Because LiDAR alone enforces clearance, the vehicle might park equally well without GaussianFormer3D. We have not run a LiDAR-only planning ablation or repeated trials, so we cannot claim that learned occupancy improves driving. This is the most important open question for the project.
+
+\textbf{Limitations.} Our results come from one static lot and four selected viewpoints, with simulator localization and known road connectivity. Pose and heading change together in the viewpoint study. Car ground truth uses shared simple proxies, not exact meshes, and the LiDAR sees those proxies even when the cameras see detailed cars. Course deliverables still not completed are ROS~2 topic interfaces and comparisons across computing platforms.
+
+% ---------------------------------------------------------------------------
+\section{Conclusion and Future Work}
+We placed a frozen, state-of-the-art camera--LiDAR occupancy network inside a closed-loop simulated parking system and measured it against exact scene geometry. The engineering result is positive. With LiDAR-enforced clearance and staleness braking, the system parked reliably in every scripted scenario despite 0.8\,s perception latency. The perception result is mostly negative. Occupied IoU is about 15\%, the model over-predicts drivable surface and structure, higher-resolution images hurt, and LiDAR history does not help in static scenes. The evidence supports using such a model as a soft prior, not as a hard safety input, without domain adaptation.
+
+Next steps, in order of value:
+\begin{enumerate}
+  \item a LiDAR-only versus LiDAR+GaussianFormer3D planning ablation with repeated trials;
+  \item reproduction of the published nuScenes score, to separate domain shift from protocol;
+  \item evaluation of the deterministic anchor policy and a visibility-aware target;
+  \item more lots, moving traffic, and held-out trajectories;
+  \item temporal memory for objects that leave the field of view.
+\end{enumerate}
+
+\section*{Team Contributions}
+\todo{One sentence per member. Must match the Git history, which is graded for individual contribution.}
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
